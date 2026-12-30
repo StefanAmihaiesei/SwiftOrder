@@ -34,7 +34,7 @@ def create_staff(data: StaffCreate, manager=Depends(require_manager)):
 
 @router.patch("/{user_id}")
 def update_staff(user_id: int, data: StaffUpdate, manager=Depends(require_manager)):
-    if user_id == manager.id:
+    if user_id == manager.id and not data.is_active:
         raise HTTPException(409, "Nu îți poți dezactiva propriul cont.")
     with SessionLocal() as db:
         user = db.get(StaffUser, user_id)

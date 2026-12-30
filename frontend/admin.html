@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Restaurant Demo — Comenzi</title>
-    <link rel="stylesheet" href="/static/style.css?v=bistro-2">
+    <link rel="stylesheet" href="/static/style.css?v=bistro-3">
 </head>
 <body class="admin-page">
     <header class="restaurant-header">
@@ -22,17 +22,11 @@
     </header>
 
     <main>
-        <nav id="staff-navigation" class="orders-tabs" hidden>
-             <button id="show-orders" type="button" class="selected"
-                    aria-pressed="true">
-                         Comenzi
-             </button>
-             <button id="show-menu-management" type="button"
-                   aria-pressed="false">
-                    Gestionare meniu
-             </button>
-            <button id="show-tables" type="button" aria-pressed="false">Mese și QR</button>
-            <button id="show-staff" type="button" aria-pressed="false">Personal</button>
+        <nav id="staff-navigation" class="orders-tabs" aria-label="Secțiuni administrare" hidden>
+            <button id="show-orders" type="button" class="selected" aria-current="true">Comenzi</button>
+            <button id="show-menu-management" type="button">Gestionare meniu</button>
+            <button id="show-tables" type="button">Mese și QR</button>
+            <button id="show-staff" type="button">Personal</button>
         </nav>
         <section id="orders-section" class="admin-section">
             <div class="admin-heading">
@@ -47,16 +41,18 @@
                 <div class="overview-item overview-new"><span>Noi</span><strong id="new-count">—</strong></div>
                 <div class="overview-item overview-preparing"><span>În preparare</span><strong id="preparing-count">—</strong></div>
             </div>
-            <div class="orders-tabs">
+            <div class="orders-tabs" role="group" aria-label="Filtru comenzi">
                 <button id="show-active" type="button">Comenzi active <span id="active-count">—</span></button>
                 <button id="show-history" type="button">Istoric</button>
             </div>
+            <p id="orders-message" role="status" aria-live="polite" hidden></p>
             <div id="orders">
                 <p>Se încarcă comenzile...</p>
             </div>
             <p id="history-count" hidden></p>
+            <button id="newer-history" type="button" hidden>Mai noi</button>
             <button id="load-more-history" type="button" hidden>
-                Încarcă mai multe
+                Mai vechi
             </button>
         </section>
         <section id="menu-management-section" class="admin-section" hidden>
@@ -64,18 +60,19 @@
                 <div><p class="eyebrow">Din bucătărie &amp; bar</p><h2>Gestionare meniu</h2></div>
                 <button id="add-product" type="button">Adaugă produs</button>
             </div>
-            <p id="menu-message" role="status" hidden></p>
-             <div id="managed-products"></div>
+            <p id="menu-message" role="status" aria-live="polite" hidden></p>
+            <div id="managed-products"></div>
         </section>
         <section id="tables-section" class="admin-section" hidden>
             <p class="eyebrow">În sală</p><h2>Mese și coduri QR</h2>
             <p>Descarcă QR-ul fiecărei mese pentru imprimare. Pentru telefon, adresa trebuie să fie accesibilă din aceeași rețea.</p>
+            <p id="tables-lan-warning" class="lan-warning" role="status" hidden></p>
             <form id="table-form" class="compact-form">
                 <label for="table-number">Numărul mesei</label>
                 <input id="table-number" type="number" min="1" max="9999" required>
                 <button type="submit">Adaugă masă</button>
             </form>
-            <p id="tables-message" role="status"></p>
+            <p id="tables-message" role="status" aria-live="polite" hidden></p>
             <div id="managed-tables" class="management-grid"></div>
         </section>
         <section id="staff-section" class="admin-section" hidden>
@@ -90,7 +87,7 @@
                 <select id="staff-role"><option value="WAITER">Ospătar</option><option value="MANAGER">Manager</option></select>
                 <button type="submit">Creează cont</button>
             </form>
-            <p id="staff-message" role="status"></p>
+            <p id="staff-message" role="status" aria-live="polite" hidden></p>
             <div id="managed-staff" class="management-grid"></div>
         </section>
     </main>
@@ -105,7 +102,7 @@
                 <label for="product-name">Nume</label>
                 <input id="product-name" type="text" maxlength="120" required>
                 <label for="product-category">Categorie</label>
-                <input id="product-category" list="product-categories" maxlength="80" required>
+                <input id="product-category" list="product-categories" maxlength="80" placeholder="ex. Pizza, Băuturi calde (implicit: Altele)">
                 <datalist id="product-categories"></datalist>
                 <label for="product-price">Preț (lei)</label>
                 <input id="product-price" type="number" inputmode="decimal" min="0" step="0.01" required>
@@ -113,15 +110,28 @@
                     <input id="product-available" type="checkbox"> Disponibil în meniu
                 </label>
             </fieldset>
-            <p id="product-form-message" role="status" hidden></p>
+            <p id="product-form-message" role="status" aria-live="polite" hidden></p>
             <div class="product-editor-actions">
                 <button id="cancel-product" class="secondary-action" type="button">Anulează</button>
                 <button id="save-product" type="submit">Salvează</button>
             </div>
         </form>
     </dialog>
+
+    <dialog id="cancel-order-dialog" aria-labelledby="cancel-order-title">
+        <form id="cancel-order-form">
+            <h2 id="cancel-order-title">Anulează comanda</h2>
+            <p id="cancel-order-description"></p>
+            <p id="cancel-order-message" role="status" aria-live="polite" hidden></p>
+            <div class="product-editor-actions">
+                <button id="dismiss-cancel-order" class="secondary-action" type="button">Renunță</button>
+                <button id="confirm-cancel-order" class="danger-action" type="submit">Confirmă anularea</button>
+            </div>
+        </form>
+    </dialog>
+
     <script src="/static/brand.js"></script>
-    <script src="/static/admin.js"></script>
-    <script src="/static/management.js"></script>
+    <script src="/static/admin.js?v=bistro-3"></script>
+    <script src="/static/management.js?v=bistro-3"></script>
 </body>
 </html>

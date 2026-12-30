@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Restaurant Demo — Meniu</title>
-    <link rel="stylesheet" href="/static/style.css?v=bistro-2">
+    <link rel="stylesheet" href="/static/style.css?v=bistro-3">
 </head>
 <body class="menu-page">
     <header class="restaurant-header">
@@ -14,7 +14,7 @@
                 <div>
                     <h1>Restaurant Demo</h1>
                     <p class="brand-credit">Powered by <strong>SwiftOrder</strong></p>
-                    <p id="table-info">Se identifică masa...</p>
+                    <p id="table-info" role="status" aria-live="polite">Se identifică masa...</p>
                 </div>
             </div>
             <button id="open-cart" type="button" aria-haspopup="dialog" aria-controls="cart-dialog" hidden>
@@ -69,14 +69,24 @@
                 <div id="cart"><p>Coșul este gol.</p></div>
                 <div class="cart-footer">
                     <p class="cart-total"><span>Total</span><strong id="cart-total">0 lei</strong></p>
+                    <p id="cart-message" role="status" aria-live="polite" hidden></p>
+                    <button id="accept-cart-changes" class="secondary-action" type="button" hidden>Acceptă actualizarea coșului</button>
                     <button id="place-order" type="button" disabled>Plasează comanda</button>
                 </div>
             </section>
         </div>
     </main>
+
+    <div id="mobile-cart-bar" class="mobile-cart-bar" hidden>
+        <button id="open-cart-bottom" type="button" aria-haspopup="dialog" aria-controls="cart-dialog">
+            <span id="mobile-cart-label">Vezi comanda (0)</span>
+            <strong id="mobile-cart-total">0 lei</strong>
+        </button>
+    </div>
+
     <dialog id="cart-dialog" aria-labelledby="cart-title"></dialog>
     <footer class="page-footer"><span>Mâncare &amp; băuturi</span><span>Powered by SwiftOrder</span></footer>
     <script src="/static/brand.js"></script>
-    <script src="/static/menu.js?v=bistro-1"></script>
+    <script src="/static/menu.js?v=bistro-3"></script>
 </body>
 </html>

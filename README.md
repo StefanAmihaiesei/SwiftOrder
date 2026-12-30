@@ -11,9 +11,9 @@ CSS and JavaScript. The interface is in Romanian.
 
 - Customers can browse categories, search for products and place orders without an account.
 - The cart stays saved if the page is refreshed.
-- Waiters can see orders and mark them as preparing or delivered.
+- Waiters can start preparing an order, mark it as delivered or cancel it.
 - Managers can edit the menu, create tables, download QR codes and manage staff accounts.
-- Delivered orders stay in the history.
+- Delivered and canceled orders stay in the history.
 
 It works on desktop and mobile, with a light and dark theme. There are no online
 payments. For now, I'm using it locally.
@@ -45,6 +45,29 @@ python seed_demo.py
 This won't add anything if you already have products or tables.
 You can also view the menu at http://127.0.0.1:8000/menu, but you need a table's
 link to actually order. The API docs are at http://127.0.0.1:8000/docs.
+
+## Ordering API
+
+Read `GET /products` before placing an order. Send the version of each product
+you showed the customer in `POST /orders`. For example, a request body for two
+coffees looks like this (replace the token, ID and version with actual values).
+
+```json
+{
+  "qr_token": "table-token",
+  "items": [{"product_id": 1, "quantity": 2, "version": "product-version"}]
+}
+```
+
+Generate a fresh `Idempotency-Key` header for each new order. If the connection
+drops, retry with the same key and body. If the menu has changed and the server
+rejects the order, show the updated cart and ask the customer to confirm again.
+
+Staff can fetch open orders with `GET /orders?view=active` and page through
+closed orders with `GET /orders?view=history&limit=20&offset=0`, newest first.
+A waiter or manager can cancel a new order or one in preparation by sending
+`{"status":"CANCELED"}` to `PATCH /orders/{id}/status`. Delivered and canceled
+orders are final.
 
 ## Testing on a phone
 

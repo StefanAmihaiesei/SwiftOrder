@@ -10,6 +10,7 @@ loginForm.addEventListener("submit", async function (event) {
     }
 
     loginButton.disabled = true;
+    loginMessage.classList.remove("message-error");
     loginMessage.textContent = "Se verifică datele...";
 
     try {
@@ -25,14 +26,19 @@ loginForm.addEventListener("submit", async function (event) {
         });
 
         if (!response.ok) {
+            const result = await response.json().catch(() => ({}));
+            loginMessage.classList.add("message-error");
             loginMessage.textContent = response.status === 401
                 ? "Username sau parolă incorectă."
-                : "Autentificarea nu a reușit. Încearcă din nou.";
+                : typeof result.detail === "string" && result.detail
+                    ? result.detail
+                    : "Autentificarea nu a reușit. Încearcă din nou.";
             return;
         }
 
         window.location.replace("/admin");
     } catch (error) {
+        loginMessage.classList.add("message-error");
         loginMessage.textContent = "Nu putem contacta serverul.";
     } finally {
         loginButton.disabled = false;

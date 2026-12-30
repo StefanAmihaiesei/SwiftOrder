@@ -1,169 +1,222 @@
-from fastapi import APIRouter, HTTPException, Header
-from hashlib import sha256
 import json
+from datetime import timezone
 from decimal import Decimal
-from sqlalchemy import func
+from hashlib import sha256
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError
 
 from database import SessionLocal
-from models import Order, OrderItem, Product, RestaurantTable, OrderReceipt
-from schemas import OrderCreate, OrderStatusUpdate
-from fastapi import Depends
 from dependencies import get_current_staff
+from models import (ACTIVE_STATUSES, CLOSED_STATUSES, Order, OrderItem, OrderReceipt, Product,
+                    RestaurantTable)
+from schemas import OrderCreate, OrderStatusUpdate
 
 router = APIRouter()
 
-def order_result(db, order):
-    table = db.get(RestaurantTable, order.table_id)
-    items = db.query(OrderItem).filter(OrderItem.order_id == order.id).all()
-    total = sum((Decimal(str(item.unit_price)) * item.quantity for item in items), Decimal(0))
-    return {"order_id": order.id, "table_number": table.number, "status": order.status, "total": float(total.quantize(Decimal("0.01")))}
+CENT = Decimal("0.01")
+ALLOWED_TRANSITIONS = {
+    "NEW": {"PREPARING", "CANCELED"},
+    "PREPARING": {"DELIVERED", "CANCELED"},
+}
+
+
+def money(value) -> Decimal:
+    return Decimal(str(value))
+
+
+def as_utc(value):
+    # SQLite returns naive datetimes; they are stored in UTC.
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def serialize_orders(db, rows):
+    """rows: (Order, table_number) pairs, already in the desired order."""
+    orders = {}
+    totals = {}
+    for order, table_number in rows:
+        orders[order.id] = {
+            "order_id": order.id,
+            "table_number": table_number,
+            "status": order.status,
+            "created_at": as_utc(order.created_at).isoformat(),
+            "items": [],
+            "total": 0.0,
+        }
+        totals[order.id] = Decimal(0)
+    if not orders:
+        return []
+    item_rows = (
+        db.query(OrderItem, func.coalesce(OrderItem.product_name, Product.name))
+        .outerjoin(Product, OrderItem.product_id == Product.id)
+        .filter(OrderItem.order_id.in_(list(orders)))
+        .order_by(OrderItem.id.asc())
+        .all()
+    )
+    for item, product_name in item_rows:
+        subtotal = money(item.unit_price) * item.quantity
+        totals[item.order_id] += subtotal
+        orders[item.order_id]["items"].append({
+            "product_id": item.product_id,
+            "name": product_name,
+            "quantity": item.quantity,
+            "unit_price": item.unit_price,
+            "subtotal": float(subtotal.quantize(CENT)),
+        })
+    for order_id, total in totals.items():
+        orders[order_id]["total"] = float(total.quantize(CENT))
+    return list(orders.values())
+
+
+def orders_query(db):
+    return db.query(Order, RestaurantTable.number).join(
+        RestaurantTable, Order.table_id == RestaurantTable.id
+    )
+
+
+def order_details(db, order_id):
+    rows = orders_query(db).filter(Order.id == order_id).all()
+    if not rows:
+        raise HTTPException(404, "Comanda nu există.")
+    return serialize_orders(db, rows)[0]
+
+
+def order_summary(db, order_id):
+    details = order_details(db, order_id)
+    return {key: details[key] for key in ("order_id", "table_number", "status", "total")}
+
+
+def order_fingerprint(data: OrderCreate) -> str:
+    # exclude_none keeps the hash of legacy requests (items without version) unchanged.
+    payload = data.model_dump(exclude_none=True)
+    return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def saved_result(db, idempotency_key, fingerprint):
+    if not idempotency_key:
+        return None
+    receipt = db.get(OrderReceipt, idempotency_key)
+    if receipt is None:
+        return None
+    if receipt.payload_hash != fingerprint:
+        raise HTTPException(409, "Aceeași cheie a fost folosită pentru altă comandă.")
+    return order_summary(db, receipt.order_id)
 
 
 @router.post("/orders", status_code=201)
 def create_order(data: OrderCreate, idempotency_key: str | None = Header(default=None, min_length=16, max_length=128)):
-    fingerprint = sha256(json.dumps(data.model_dump(), sort_keys=True).encode()).hexdigest()
+    fingerprint = order_fingerprint(data)
+    quantities = {}
+    versions = {}
+    for item in data.items:
+        quantities[item.product_id] = quantities.get(item.product_id, 0) + item.quantity
+        versions.setdefault(item.product_id, set()).add(item.version)
+        if quantities[item.product_id] > 99:
+            raise HTTPException(422, "Maximum 99 bucăți dintr-un produs.")
     with SessionLocal() as db:
-        def previous_result():
-            receipt = db.get(OrderReceipt, idempotency_key) if idempotency_key else None
-            if receipt:
-                if receipt.payload_hash != fingerprint:
-                    raise HTTPException(409, "Aceeași cheie a fost folosită pentru altă comandă.")
-                return order_result(db, db.get(Order, receipt.order_id))
-        previous = previous_result()
+        # A saved receipt always wins, even if the menu changed since.
+        previous = saved_result(db, idempotency_key, fingerprint)
         if previous:
             return previous
         table = db.query(RestaurantTable).filter(RestaurantTable.qr_token == data.qr_token).first()
         if table is None:
             raise HTTPException(404, "Masa nu a fost găsită. Scanează din nou QR-ul.")
-        quantities = {}
-        for item in data.items:
-            quantities[item.product_id] = quantities.get(item.product_id, 0) + item.quantity
-            if quantities[item.product_id] > 99:
-                raise HTTPException(422, "Maximum 99 bucăți dintr-un produs.")
-        checked = []
-        for product_id, quantity in quantities.items():
-            product = db.get(Product, product_id)
-            if product is None:
-                raise HTTPException(404, "Un produs nu mai există. Reîncarcă meniul.")
-            if product.available != 1:
-                raise HTTPException(409, f"{product.name} nu mai este disponibil. Actualizează coșul.")
-            checked.append((product, quantity))
-        order = Order(table_id=table.id)
-        db.add(order)
-        db.flush()
-        for product, quantity in checked:
-            db.add(OrderItem(order_id=order.id, product_id=product.id, product_name=product.name,
-                             quantity=quantity, unit_price=product.price))
-        if idempotency_key:
-            db.add(OrderReceipt(key=idempotency_key, payload_hash=fingerprint, order_id=order.id))
         try:
+            order = Order(table_id=table.id)
+            db.add(order)
+            # The first INSERT takes SQLite's write lock: from here on, no other
+            # request can change products or save this receipt until we finish.
+            db.flush()
+            previous = saved_result(db, idempotency_key, fingerprint)
+            if previous:
+                db.rollback()
+                return previous
+            # A table deleted and recreated before the INSERT can reuse its ID.
+            if db.query(RestaurantTable.qr_token).filter_by(id=table.id).scalar() != data.qr_token:
+                raise HTTPException(404, "Masa s-a schimbat. Scanează din nou QR-ul.")
+            checked = []
+            changed = []
+            for product_id, quantity in quantities.items():
+                product = db.get(Product, product_id)
+                if product is None:
+                    raise HTTPException(404, "Un produs nu mai există. Reîncarcă meniul.")
+                if product.available != 1:
+                    raise HTTPException(409, f"{product.name} nu mai este disponibil. Actualizează coșul.")
+                if product.version is None or versions[product_id] != {product.version}:
+                    changed.append(product.name)
+                checked.append((product, quantity))
+            if changed:
+                raise HTTPException(
+                    409,
+                    "Meniul s-a schimbat pentru: " + ", ".join(changed)
+                    + ". Verifică prețurile din coș și confirmă din nou comanda.",
+                )
+            for product, quantity in checked:
+                db.add(OrderItem(order_id=order.id, product_id=product.id, product_name=product.name,
+                                 quantity=quantity, unit_price=product.price))
+            if idempotency_key:
+                db.add(OrderReceipt(key=idempotency_key, payload_hash=fingerprint, order_id=order.id))
             db.commit()
         except IntegrityError:
             db.rollback()
-            previous = previous_result()
+            previous = saved_result(db, idempotency_key, fingerprint)
             if previous:
                 return previous
-            raise
-        return order_result(db, order)
+            raise HTTPException(409, "Meniul sau masa s-au schimbat. Reîncarcă și încearcă din nou.")
+        return order_summary(db, order.id)
+
 
 @router.get("/orders", dependencies=[Depends(get_current_staff)])
-def get_order():
-    db = SessionLocal()
-    try:
-        rows = db.query(Order, RestaurantTable.number).join(RestaurantTable, Order.table_id == RestaurantTable.id).order_by(Order.created_at.asc(), Order.id.asc()).all()
-        orders_by_id = {}
-        for order, table_number in rows:
-            orders_by_id[order.id] = {
-                "order_id": order.id,
-                "table_number": table_number,
-                "status": order.status,
-                "created_at": order.created_at,
-                "items": [],
-                "total": 0,
-            }
-        if not orders_by_id:
-            return []
-        item_rows = (
-            db.query(OrderItem, func.coalesce(OrderItem.product_name, Product.name))
-            .join(Product, OrderItem.product_id == Product.id)
-            .filter(OrderItem.order_id.in_(list(orders_by_id)))
-            .order_by(OrderItem.id.asc())
-            .all()
-        )
-        for item, product_name in item_rows:
-            order_data = orders_by_id[item.order_id]
-            subtotal = float(Decimal(str(item.unit_price)) * item.quantity)
+def get_orders(
+    view: Literal["active", "history"] | None = None,
+    limit: int = Query(default=20, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    with SessionLocal() as db:
+        query = orders_query(db)
+        if view == "active":
+            query = query.filter(Order.status.in_(ACTIVE_STATUSES))
+        if view == "history":
+            query = (query.filter(Order.status.in_(CLOSED_STATUSES))
+                     .order_by(Order.created_at.desc(), Order.id.desc())
+                     .limit(limit).offset(offset))
+        else:
+            # Without view: every order, oldest first (original behavior).
+            query = query.order_by(Order.created_at.asc(), Order.id.asc())
+        return serialize_orders(db, query.all())
 
-            order_data["items"].append({
-                "product_id": item.product_id,
-                "name": product_name,
-                "quantity": item.quantity,
-                "unit_price": item.unit_price,
-                "subtotal": round(subtotal, 2),
-            })
-            order_data["total"] += subtotal
-        for order_data in orders_by_id.values():
-            order_data["total"] = round(order_data["total"], 2)
-        return list(orders_by_id.values())
-    finally:
-        db.close()
 
-        
 @router.get("/orders/{order_id}", dependencies=[Depends(get_current_staff)])
 def get_order_details(order_id: int):
-    db = SessionLocal()
-    try:
-        order = db.get(Order, order_id)
-        if order is None:
-            raise HTTPException(status_code = 404, detail = "Order not found!")
-        table = db.get(RestaurantTable, order.table_id)
-        rows = (
-            db.query(OrderItem, func.coalesce(OrderItem.product_name, Product.name)).join(Product, OrderItem.product_id == Product.id).filter(OrderItem.order_id == order.id).all()
-        )
-        items = []
-        total = 0
-        for item, product_name in rows:
-            subtotal = float(Decimal(str(item.unit_price)) * item.quantity)
-            total+=subtotal
-            items.append({
-                "product_id": item.product_id,
-                "name": product_name,
-                "quantity": item.quantity,
-                "unit_price": item.unit_price,
-                "subtotal": round(subtotal, 2),
-            })
-        return {
-            "order_id": order.id,
-            "table_number": table.number,
-            "status": order.status,
-            "created_at": order.created_at,
-            "items": items,
-            "total": round(total, 2),
-        }
+    with SessionLocal() as db:
+        return order_details(db, order_id)
 
-    finally:
-        db.close()
 
 @router.patch("/orders/{order_id}/status", dependencies=[Depends(get_current_staff)])
 def update_order_status(order_id: int, changes: OrderStatusUpdate):
-    db = SessionLocal()
-    try:
+    with SessionLocal() as db:
         order = db.get(Order, order_id)
         if order is None:
-            raise HTTPException(status_code=404, detail="Order not found")
-        result = {"order_id": order.id, "status": order.status}
-        allowed_transitions = {"NEW": "PREPARING","PREPARING": "DELIVERED"}
-        if changes.status != order.status:
-            next_status = allowed_transitions.get(order.status)
-            if changes.status != next_status:
-                raise HTTPException(  status_code=409,detail="Invalid status transition")
-            order.status = changes.status
-            result["status"] = changes.status
-            db.commit()
-        return result
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+            raise HTTPException(404, "Comanda nu există.")
+        current = order.status
+        if changes.status == current:
+            return {"order_id": order.id, "status": current}
+        if changes.status not in ALLOWED_TRANSITIONS.get(current, set()):
+            raise HTTPException(409, "Tranziție de status nepermisă.")
+        # Conditional write: fails if another request changed the status meanwhile.
+        result = db.execute(
+            update(Order)
+            .where(Order.id == order_id, Order.status == current)
+            .values(status=changes.status)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            latest = db.get(Order, order_id)
+            if latest is not None and latest.status == changes.status:
+                return {"order_id": order_id, "status": latest.status}
+            raise HTTPException(409, "Comanda a fost actualizată între timp. Reîncarcă lista.")
+        db.commit()
+        return {"order_id": order_id, "status": changes.status}

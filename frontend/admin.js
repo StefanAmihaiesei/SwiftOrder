@@ -1,5 +1,7 @@
 const ordersContainer = document.getElementById("orders");
+const ordersMessage = document.getElementById("orders-message");
 const historyCount = document.getElementById("history-count");
+const newerHistoryButton = document.getElementById("newer-history");
 const loadMoreHistoryButton = document.getElementById("load-more-history");
 const refreshStatus = document.getElementById("refresh-status");
 const activeCount = document.getElementById("active-count");
@@ -7,22 +9,32 @@ const newCount = document.getElementById("new-count");
 const preparingCount = document.getElementById("preparing-count");
 const pendingStatusOrders = new Set();
 const logoutButton = document.getElementById("logout-button");
-const statusLabels = { NEW: "Nouă", PREPARING: "În preparare", DELIVERED: "Livrată" };
+const statusLabels = {
+    NEW: "Nouă",
+    PREPARING: "În preparare",
+    DELIVERED: "Livrată",
+    CANCELED: "Anulată"
+};
 const priceFormatter = new Intl.NumberFormat("ro-RO", { style: "currency", currency: "RON" });
-const historyPageSize = 10;
-let historyLimit = historyPageSize;
+const historyPageSize = 20;
+let historyOffset = 0;
 let showHistory = false;
+let renderedOrdersView = null;
 const staffInfo = document.getElementById("staff-info");
 let currentStaff = null;
 let latestRequestId = 0;
 let leavingAdmin = false;
 let isLoggingOut = false;
 let refreshTimer;
+
 const staffNavigation = document.getElementById("staff-navigation");
 const ordersSection = document.getElementById("orders-section");
 const menuManagementSection = document.getElementById("menu-management-section");
 const showOrdersButton = document.getElementById("show-orders");
 const showMenuButton = document.getElementById("show-menu-management");
+const showActiveButton = document.getElementById("show-active");
+const showHistoryButton = document.getElementById("show-history");
+
 const managedProducts = document.getElementById("managed-products");
 const addProductButton = document.getElementById("add-product");
 const menuMessage = document.getElementById("menu-message");
@@ -38,16 +50,66 @@ const productDeleteWarning = document.getElementById("product-delete-warning");
 const productFormMessage = document.getElementById("product-form-message");
 const cancelProductButton = document.getElementById("cancel-product");
 const saveProductButton = document.getElementById("save-product");
+
+const cancelOrderDialog = document.getElementById("cancel-order-dialog");
+const cancelOrderForm = document.getElementById("cancel-order-form");
+const cancelOrderDescription = document.getElementById("cancel-order-description");
+const cancelOrderMessage = document.getElementById("cancel-order-message");
+const dismissCancelOrderButton = document.getElementById("dismiss-cancel-order");
+const confirmCancelOrderButton = document.getElementById("confirm-cancel-order");
+
+const suggestedCategories = [
+    "Pizza", "Burgeri", "Paste", "Salate", "Garnituri",
+    "Patiserie", "Deserturi", "Băuturi calde", "Băuturi reci",
+    "Băuturi alcoolice", "Altele"
+];
+
 let productRequestId = 0;
 let editedProductId = null;
+let editedProductVersion = null;
 let productEditorMode = "add";
 let savingProduct = false;
+let cancelingOrder = null;
+let isCancelingOrder = false;
 
-function setProductMessage(element, message, isError = false) {
+function setStatusMessage(element, message, isError = false) {
+    if (!element) return;
     element.textContent = message;
     element.hidden = !message;
-    element.classList.toggle("message-error", isError);
+    element.classList.toggle("message-error", Boolean(message) && isError);
 }
+
+function setCurrentNavButton(button, isCurrent) {
+    button.classList.toggle("selected", isCurrent);
+    if (isCurrent) {
+        button.setAttribute("aria-current", "true");
+    } else {
+        button.removeAttribute("aria-current");
+    }
+}
+
+function syncModalBodyClass() {
+    document.body.classList.toggle(
+        "product-editor-open",
+        Boolean(productEditor.open || cancelOrderDialog.open)
+    );
+}
+
+function populateCategoryOptions(extraCategories = []) {
+    const datalist = document.getElementById("product-categories");
+    const unique = [...new Set([...suggestedCategories, ...extraCategories.filter(Boolean)])]
+        .sort((a, b) => a.localeCompare(b, "ro"));
+    const fragment = document.createDocumentFragment();
+    for (const categoryName of unique) {
+        const option = document.createElement("option");
+        option.value = categoryName;
+        option.textContent = categoryName;
+        fragment.append(option);
+    }
+    datalist.replaceChildren(fragment);
+}
+
+populateCategoryOptions();
 
 function openProductEditor(product = null, mode = "edit") {
     if (currentStaff?.role !== "MANAGER" || leavingAdmin || isLoggingOut || savingProduct) {
@@ -55,18 +117,19 @@ function openProductEditor(product = null, mode = "edit") {
     }
     productForm.reset();
     editedProductId = product?.id ?? null;
+    editedProductVersion = product?.version ?? null;
     productEditorMode = product ? mode : "add";
     const deleting = productEditorMode === "delete";
     productEditorTitle.textContent = deleting ? "Șterge produs" : product ? "Editează produs" : "Adaugă produs";
     productName.value = product?.name ?? "";
-    const selectedCategory = product?.category ?? "Altele";
-    if (![...document.getElementById("product-categories").options].some(option => option.value === selectedCategory)) {
+    if (product?.category && ![...document.getElementById("product-categories").options].some(option => option.value === product.category)) {
         const option = document.createElement("option");
-        option.value = selectedCategory;
-        option.textContent = selectedCategory;
+        option.value = product.category;
+        option.textContent = product.category;
         document.getElementById("product-categories").append(option);
     }
-    productCategory.value = product?.category ?? "Altele";
+    // Keep empty on "add" so <datalist> does not filter out all other categories.
+    productCategory.value = product ? (product.category ?? "Altele") : "";
     productPrice.value = product?.price ?? "";
     productAvailable.checked = product ? product.available === 1 : true;
     productFields.hidden = deleting;
@@ -79,9 +142,9 @@ function openProductEditor(product = null, mode = "edit") {
     saveProductButton.classList.toggle("danger-action", deleting);
     saveProductButton.disabled = false;
     cancelProductButton.disabled = false;
-    setProductMessage(productFormMessage, "");
+    setStatusMessage(productFormMessage, "");
     productEditor.showModal();
-    document.body.classList.add("product-editor-open");
+    syncModalBodyClass();
     (deleting ? cancelProductButton : productName).focus();
 }
 
@@ -92,7 +155,7 @@ cancelProductButton.addEventListener("click", () => {
 productEditor.addEventListener("cancel", event => {
     if (savingProduct) event.preventDefault();
 });
-productEditor.addEventListener("close", () => document.body.classList.remove("product-editor-open"));
+productEditor.addEventListener("close", syncModalBodyClass);
 
 productForm.addEventListener("submit", async function (event) {
     event.preventDefault();
@@ -102,10 +165,10 @@ productForm.addEventListener("submit", async function (event) {
     if (!deleting) {
         if (!productForm.reportValidity()) return;
         const name = productName.value.trim();
-        const category = productCategory.value.trim();
+        const category = productCategory.value.trim() || "Altele";
         const price = Number(productPrice.value);
-        if (!name || !category || !Number.isFinite(price) || price < 0) {
-            setProductMessage(productFormMessage, "Completează numele, categoria și un preț valid.", true);
+        if (!name || !Number.isFinite(price) || price < 0) {
+            setStatusMessage(productFormMessage, "Completează numele și un preț valid.", true);
             return;
         }
         data = { name, category, price, available: productAvailable.checked ? 1 : 0 };
@@ -114,10 +177,14 @@ productForm.addEventListener("submit", async function (event) {
     productFields.disabled = true;
     saveProductButton.disabled = true;
     cancelProductButton.disabled = true;
-    setProductMessage(productFormMessage, deleting ? "Se șterge..." : "Se salvează...");
+    setStatusMessage(productFormMessage, deleting ? "Se șterge..." : "Se salvează...");
     try {
         const method = deleting ? "DELETE" : editedProductId === null ? "POST" : "PATCH";
-        const url = editedProductId === null ? "/products" : "/products/" + editedProductId;
+        let url = editedProductId === null ? "/products" : "/products/" + editedProductId;
+        if (editedProductVersion) {
+            if (deleting) url += "?version=" + encodeURIComponent(editedProductVersion);
+            else data.version = editedProductVersion;
+        }
         const options = { method };
         if (data) {
             options.headers = { "Content-Type": "application/json" };
@@ -134,15 +201,16 @@ productForm.addEventListener("submit", async function (event) {
                 : response.status === 404 ? "Produsul nu mai există. Închide formularul și redeschide lista."
                 : typeof result.detail === "string" ? result.detail
                 : "Datele nu au putut fi salvate. Verifică formularul și încearcă din nou.";
-            setProductMessage(productFormMessage, message, true);
+            setStatusMessage(productFormMessage, message, true);
+            if (response.status === 409 || response.status === 404) await loadManagedProducts();
             return;
         }
         if (leavingAdmin) return;
         productEditor.close();
-        setProductMessage(menuMessage, deleting ? "Produsul a fost șters." : "Produsul a fost salvat.");
+        setStatusMessage(menuMessage, deleting ? "Produsul a fost șters." : "Produsul a fost salvat.");
         await loadManagedProducts();
     } catch (error) {
-        if (!leavingAdmin) setProductMessage(productFormMessage, "Nu putem contacta serverul. Încearcă din nou.", true);
+        if (!leavingAdmin) setStatusMessage(productFormMessage, "Nu putem contacta serverul. Încearcă din nou.", true);
     } finally {
         savingProduct = false;
         productFields.disabled = deleting;
@@ -156,34 +224,34 @@ async function loadManagedProducts() {
         return;
     }
     const requestId = ++productRequestId;
-    managedProducts.textContent = "Se încarcă produsele...";
+    if (!managedProducts.children.length) {
+        managedProducts.textContent = "Se încarcă produsele...";
+    }
     try {
         const response = await fetch("/products");
         if (requestId !== productRequestId || leavingAdmin || isLoggingOut) return;
         if (!response.ok) {
-            managedProducts.textContent = "Nu putem încărca produsele.";
+            if (!managedProducts.querySelector(".product-card")) {
+                managedProducts.textContent = "Nu putem încărca produsele.";
+            } else {
+                setStatusMessage(menuMessage, "Lista de produse nu a putut fi actualizată.", true);
+            }
             return;
         }
         const products = await response.json();
         if (requestId !== productRequestId || leavingAdmin || isLoggingOut) {
             return;
         }
+        const typedCategory = productCategory.value;
+        populateCategoryOptions(products.map(product => product.category));
+        if (productEditor.open) {
+            productCategory.value = typedCategory;
+        }
         if (products.length === 0) {
             managedProducts.textContent = "Nu există produse.";
             return;
         }
         const fragment = document.createDocumentFragment();
-        const categoryFragment = document.createDocumentFragment();
-        for (const categoryName of [...new Set(["Altele", ...products.map(product => product.category)])].sort((a, b) => a.localeCompare(b, "ro"))) {
-            const option = document.createElement("option");
-            option.value = categoryName;
-            option.textContent = categoryName;
-            categoryFragment.append(option);
-        }
-        const previousCategory = productCategory.value;
-        document.getElementById("product-categories").replaceChildren(categoryFragment);
-        productCategory.value = [...document.getElementById("product-categories").options].some(option => option.value === previousCategory)
-            ? previousCategory : "Altele";
         for (const product of products) {
             const card = document.createElement("div");
             card.className = "product-card";
@@ -219,7 +287,11 @@ async function loadManagedProducts() {
         managedProducts.replaceChildren(fragment);
     } catch (error) {
         if (requestId === productRequestId && !leavingAdmin && !isLoggingOut) {
-            managedProducts.textContent = "Verifică conexiunea la server.";
+            if (!managedProducts.querySelector(".product-card")) {
+                managedProducts.textContent = "Verifică conexiunea la server.";
+            } else {
+                setStatusMessage(menuMessage, "Nu putem contacta serverul pentru actualizarea produselor.", true);
+            }
         }
     }
 }
@@ -232,13 +304,13 @@ function selectAdminSection(showMenu) {
     ordersSection.hidden = showMenu;
     menuManagementSection.hidden = !showMenu;
 
-    showOrdersButton.classList.toggle("selected", !showMenu);
-    showMenuButton.classList.toggle("selected", showMenu);
+    setCurrentNavButton(showOrdersButton, !showMenu);
+    setCurrentNavButton(showMenuButton, showMenu);
 
-    showOrdersButton.setAttribute("aria-pressed", String(!showMenu));
-    showMenuButton.setAttribute("aria-pressed", String(showMenu));
     if (showMenu) {
         loadManagedProducts();
+    } else {
+        triggerOrdersRefresh();
     }
 }
 
@@ -258,6 +330,7 @@ function redirectToLogin() {
     latestRequestId++;
     productRequestId++;
     if (productEditor.open) productEditor.close();
+    if (cancelOrderDialog.open) cancelOrderDialog.close();
     managedProducts.replaceChildren();
     clearTimeout(refreshTimer);
     ordersContainer.replaceChildren();
@@ -270,84 +343,188 @@ logoutButton.addEventListener("click", async function () {
     }
     isLoggingOut = true;
     latestRequestId++;
+    clearTimeout(refreshTimer);
     logoutButton.disabled = true;
     try {
         const response = await fetch("/auth/logout", { method: "POST" });
         if (!response.ok && response.status !== 401) {
-            alert("Deconectarea nu a reușit. Încearcă din nou.");
+            setStatusMessage(ordersMessage, "Deconectarea nu a reușit. Încearcă din nou.", true);
             return;
         }
         redirectToLogin();
     } catch (error) {
-        alert("Nu putem contacta serverul. Încearcă din nou.");
+        setStatusMessage(ordersMessage, "Nu putem contacta serverul pentru deconectare. Încearcă din nou.", true);
     } finally {
         isLoggingOut = false;
         logoutButton.disabled = leavingAdmin;
+        if (!leavingAdmin) {
+            scheduleOrdersRefresh();
+        }
     }
 });
 
-document.getElementById("show-active").addEventListener("click", function () {
-    showHistory = false;
-    loadOrders();
+function openCancelOrderDialog(order) {
+    if (leavingAdmin || isLoggingOut || isCancelingOrder || pendingStatusOrders.has(order.order_id)) {
+        return;
+    }
+    cancelingOrder = order;
+    cancelOrderDescription.textContent =
+        "Anulezi comanda #" + order.order_id + " de la Masa " + order.table_number +
+        " (" + priceFormatter.format(order.total) + ")? Comanda va fi mutată în istoric cu statusul Anulată.";
+    setStatusMessage(cancelOrderMessage, "");
+    dismissCancelOrderButton.disabled = false;
+    confirmCancelOrderButton.disabled = false;
+    cancelOrderDialog.showModal();
+    syncModalBodyClass();
+    dismissCancelOrderButton.focus();
+}
+
+dismissCancelOrderButton.addEventListener("click", function () {
+    if (!isCancelingOrder) {
+        cancelOrderDialog.close();
+    }
 });
 
-document.getElementById("show-history").addEventListener("click", function () {
+cancelOrderDialog.addEventListener("cancel", function (event) {
+    if (isCancelingOrder) {
+        event.preventDefault();
+    }
+});
+
+cancelOrderDialog.addEventListener("close", function () {
+    if (!isCancelingOrder) {
+        cancelingOrder = null;
+    }
+    syncModalBodyClass();
+});
+
+cancelOrderForm.addEventListener("submit", async function (event) {
+    event.preventDefault();
+    if (!cancelingOrder || isCancelingOrder || leavingAdmin || isLoggingOut) {
+        return;
+    }
+    isCancelingOrder = true;
+    dismissCancelOrderButton.disabled = true;
+    confirmCancelOrderButton.disabled = true;
+    setStatusMessage(cancelOrderMessage, "Se anulează comanda...");
+    const targetOrderId = cancelingOrder.order_id;
+    try {
+        const outcome = await changeOrderStatus(targetOrderId, "CANCELED", { fromCancelDialog: true });
+        if (leavingAdmin) return;
+        if (outcome.ok) {
+            cancelOrderDialog.close();
+            setStatusMessage(ordersMessage, "Comanda #" + targetOrderId + " a fost anulată.");
+        } else if (outcome.conflict) {
+            cancelOrderDialog.close();
+            setStatusMessage(ordersMessage, outcome.message, true);
+        } else {
+            setStatusMessage(cancelOrderMessage, outcome.message, true);
+        }
+    } finally {
+        isCancelingOrder = false;
+        dismissCancelOrderButton.disabled = false;
+        confirmCancelOrderButton.disabled = false;
+    }
+});
+
+showActiveButton.addEventListener("click", function () {
+    showHistory = false;
+    setStatusMessage(ordersMessage, "");
+    triggerOrdersRefresh();
+});
+
+showHistoryButton.addEventListener("click", function () {
     if (!showHistory) {
-        historyLimit = historyPageSize;
+        historyOffset = 0;
     }
     showHistory = true;
-    loadOrders();
+    setStatusMessage(ordersMessage, "");
+    triggerOrdersRefresh();
 });
 
-loadMoreHistoryButton.addEventListener("click", function () {
-    historyLimit += historyPageSize;
-    loadOrders();
-});
+async function changeHistoryPage(delta) {
+    newerHistoryButton.disabled = loadMoreHistoryButton.disabled = true;
+    clearTimeout(refreshTimer);
+    try {
+        await loadOrders(Math.max(0, historyOffset + delta));
+    } finally {
+        newerHistoryButton.disabled = loadMoreHistoryButton.disabled = false;
+        scheduleOrdersRefresh();
+    }
+}
 
-async function loadOrders() {
+newerHistoryButton.addEventListener("click", () => changeHistoryPage(-historyPageSize));
+loadMoreHistoryButton.addEventListener("click", () => changeHistoryPage(historyPageSize));
+
+function formatOrderTimestamp(createdAt, isActive) {
+    const timestamp = /Z$|[+-]\d{2}:\d{2}$/i.test(createdAt)
+        ? createdAt : createdAt + "Z";
+    const orderDate = new Date(timestamp);
+    const formatted = orderDate.toLocaleString("ro-RO", {
+        day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit"
+    });
+    if (!isActive || Number.isNaN(orderDate.getTime())) {
+        return "Plasată: " + formatted;
+    }
+    const elapsedMinutes = Math.max(0, Math.floor((Date.now() - orderDate.getTime()) / 60000));
+    const elapsedText = elapsedMinutes < 1 ? "acum <1 min" : "acum " + elapsedMinutes + " min";
+    return "Plasată: " + formatted + " · " + elapsedText;
+}
+
+function handleOrdersLoadFailure(historyView, statusText, emptyErrorText) {
+    refreshStatus.textContent = statusText;
+    refreshStatus.classList.add("refresh-error");
+    const targetView = historyView ? "history" : "active";
+    const hasCurrentViewCards = renderedOrdersView === targetView && Boolean(ordersContainer.querySelector(".order-card"));
+    if (!hasCurrentViewCards) {
+        renderedOrdersView = null;
+        historyCount.hidden = true;
+        newerHistoryButton.hidden = loadMoreHistoryButton.hidden = true;
+        ordersContainer.textContent = emptyErrorText;
+    }
+}
+
+async function loadOrders(offset = historyOffset) {
     if (leavingAdmin || isLoggingOut) {
         return;
     }
     const requestId = ++latestRequestId;
     const historyView = showHistory;
-    const visibleHistoryLimit = historyLimit;
 
-    document.getElementById("show-active").classList.toggle("selected", !historyView);
-    document.getElementById("show-history").classList.toggle("selected", historyView);
-    document.getElementById("show-active").setAttribute("aria-pressed", !historyView);
-    document.getElementById("show-history").setAttribute("aria-pressed", historyView);
+    setCurrentNavButton(showActiveButton, !historyView);
+    setCurrentNavButton(showHistoryButton, historyView);
     if (!historyView) {
         historyCount.hidden = true;
-        loadMoreHistoryButton.hidden = true;
+        newerHistoryButton.hidden = loadMoreHistoryButton.hidden = true;
     }
 
-    let allOrders;
+    let activeOrders = [];
+    let historyOrders = [];
     try {
-        const response = await fetch("/orders");
-        if (requestId !== latestRequestId) {
-            return;
+        const requests = [fetch("/orders?view=active")];
+        if (historyView) {
+            // One extra row tells us whether an older page exists.
+            requests.push(fetch(`/orders?view=history&limit=${historyPageSize + 1}&offset=${offset}`));
         }
-        if (response.status === 401) {
+        const responses = await Promise.all(requests);
+        if (requestId !== latestRequestId) return;
+        if (responses.some(response => response.status === 401)) {
             redirectToLogin();
             return;
         }
-        if (!response.ok) {
-            refreshStatus.textContent = "Actualizarea a eșuat";
-            refreshStatus.classList.add("refresh-error");
-            historyCount.hidden = true;
-            loadMoreHistoryButton.hidden = true;
-            ordersContainer.textContent = "Nu am putut încărca comenzile.";
+        if (responses.some(response => !response.ok)) {
+            handleOrdersLoadFailure(historyView, "Actualizarea a eșuat", "Nu am putut încărca comenzile.");
             return;
         }
-        allOrders = await response.json();
+        [activeOrders, historyOrders = []] = await Promise.all(responses.map(response => response.json()));
     } catch (error) {
         if (requestId === latestRequestId) {
             console.error(error);
-            refreshStatus.textContent = "Conexiune întreruptă";
-            refreshStatus.classList.add("refresh-error");
-            historyCount.hidden = true;
-            loadMoreHistoryButton.hidden = true;
-            ordersContainer.textContent = "Nu am putut încărca comenzile. Verifică conexiunea.";
+            handleOrdersLoadFailure(
+                historyView,
+                "Conexiune întreruptă · se reîncearcă",
+                "Nu am putut încărca comenzile. Verifică conexiunea."
+            );
         }
         return;
     }
@@ -356,38 +533,41 @@ async function loadOrders() {
         return;
     }
 
-    newCount.textContent = allOrders.filter(order => order.status === "NEW").length;
-    preparingCount.textContent = allOrders.filter(order => order.status === "PREPARING").length;
-    activeCount.textContent = allOrders.filter(order => order.status !== "DELIVERED").length;
+    newCount.textContent = activeOrders.filter(order => order.status === "NEW").length;
+    preparingCount.textContent = activeOrders.filter(order => order.status === "PREPARING").length;
+    activeCount.textContent = activeOrders.length;
     refreshStatus.textContent = "Actualizat la " + new Date().toLocaleTimeString("ro-RO", { hour: "2-digit", minute: "2-digit" });
     refreshStatus.classList.remove("refresh-error");
 
-    const orders = allOrders.filter(function (order) {
-        return historyView
-            ? order.status === "DELIVERED"
-            : order.status !== "DELIVERED";
-    });
-    if (historyView) {
-        orders.reverse();
-    }
-    const visibleOrders = historyView ? orders.slice(0, visibleHistoryLimit) : orders;
-    const fragment = document.createDocumentFragment();
+    const visibleOrders = historyView ? historyOrders.slice(0, historyPageSize) : activeOrders;
+    const targetView = historyView ? "history" : "active";
 
-    if (orders.length === 0) {
+    const activeEl = document.activeElement;
+    const hadOrderFocus = Boolean(activeEl && ordersContainer.contains(activeEl));
+    const focusedOrderId = hadOrderFocus ? activeEl.dataset?.orderId : null;
+    const focusedOrderAction = hadOrderFocus ? activeEl.dataset?.orderAction : null;
+
+    if (visibleOrders.length === 0) {
+        renderedOrdersView = targetView;
         historyCount.hidden = true;
-        loadMoreHistoryButton.hidden = true;
+        newerHistoryButton.hidden = loadMoreHistoryButton.hidden = true;
         const emptyMessage = document.createElement("p");
         emptyMessage.className = "orders-empty";
         emptyMessage.textContent = historyView
-            ? "Nu există comenzi livrate."
+            ? "Nu există comenzi în istoric."
             : "Toate mesele sunt la zi. Comenzile noi vor apărea aici.";
         ordersContainer.replaceChildren(emptyMessage);
         return;
     }
 
+    const fragment = document.createDocumentFragment();
     for (const order of visibleOrders) {
+        const isActiveOrder = order.status === "NEW" || order.status === "PREPARING";
         const card = document.createElement("div");
         card.className = "order-card";
+        card.classList.toggle("order-is-new", order.status === "NEW");
+        card.classList.toggle("order-is-canceled", order.status === "CANCELED");
+
         const heading = document.createElement("div");
         heading.className = "order-card-heading";
         const title = document.createElement("div");
@@ -402,19 +582,14 @@ async function loadOrders() {
         status.textContent = statusLabels[order.status] || order.status;
         heading.append(title, status);
         card.append(heading);
+
         const dateLine = document.createElement("p");
         dateLine.className = "order-date";
-        const timestamp = /Z$|[+-]\d{2}:\d{2}$/i.test(order.created_at)
-            ? order.created_at : order.created_at + "Z";
-        const orderDate = new Date(timestamp);
-
-        dateLine.textContent = "Plasată: " + orderDate.toLocaleString("ro-RO", {
-            day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit"
-        });
+        dateLine.textContent = formatOrderTimestamp(order.created_at, isActiveOrder);
         card.append(dateLine);
-        fragment.append(card);
-        const products = document.createElement("ul");
-        products.className = "order-products";
+
+        const productsList = document.createElement("ul");
+        productsList.className = "order-products";
         for (const product of order.items) {
             const productLine = document.createElement("li");
             const quantity = document.createElement("span");
@@ -423,9 +598,9 @@ async function loadOrders() {
             const name = document.createElement("span");
             name.textContent = product.name;
             productLine.append(quantity, name);
-            products.append(productLine);
+            productsList.append(productLine);
         }
-        card.append(products);
+        card.append(productsList);
 
         const footer = document.createElement("div");
         footer.className = "order-footer";
@@ -437,50 +612,105 @@ async function loadOrders() {
         totalValue.textContent = priceFormatter.format(order.total);
         totalLine.append(totalLabel, totalValue);
         footer.append(totalLine);
-        card.append(footer);
 
-        if (order.status === "NEW" || order.status === "PREPARING") {
+        if (isActiveOrder) {
+            const isBusy = pendingStatusOrders.has(order.order_id);
+            const actionsRow = document.createElement("div");
+            actionsRow.className = "order-actions";
+
             const statusButton = document.createElement("button");
+            statusButton.type = "button";
             statusButton.className = "order-action";
-            statusButton.disabled = pendingStatusOrders.has(order.order_id);
+            statusButton.disabled = isBusy;
+            statusButton.dataset.orderId = String(order.order_id);
+            statusButton.dataset.orderAction = "advance";
             const nextStatus = order.status === "NEW" ? "PREPARING" : "DELIVERED";
-
             statusButton.textContent = order.status === "NEW"
                 ? "Începe prepararea"
                 : "Marchează livrată";
 
+            const cancelButton = document.createElement("button");
+            cancelButton.type = "button";
+            cancelButton.className = "order-cancel-action danger-action";
+            cancelButton.disabled = isBusy;
+            cancelButton.dataset.orderId = String(order.order_id);
+            cancelButton.dataset.orderAction = "cancel";
+            cancelButton.textContent = "Anulează comanda";
+
             statusButton.addEventListener("click", async function () {
                 statusButton.disabled = true;
-
+                cancelButton.disabled = true;
                 try {
-                    await changeOrderStatus(order.order_id, nextStatus);
+                    const outcome = await changeOrderStatus(order.order_id, nextStatus);
+                    if (!outcome.ok && !leavingAdmin) {
+                        setStatusMessage(ordersMessage, outcome.message, true);
+                    } else if (outcome.ok) {
+                        setStatusMessage(ordersMessage, "");
+                    }
                 } finally {
                     statusButton.disabled = false;
+                    cancelButton.disabled = false;
                 }
             });
 
-            footer.append(statusButton);
+            cancelButton.addEventListener("click", function () {
+                openCancelOrderDialog(order);
+            });
+
+            actionsRow.append(statusButton, cancelButton);
+            footer.append(actionsRow);
         }
+
+        card.append(footer);
+        fragment.append(card);
     }
+
     if (requestId !== latestRequestId) {
         return;
     }
 
+    const changedPage = historyView && offset !== historyOffset;
     const scrollPosition = window.scrollY;
+    renderedOrdersView = targetView;
     ordersContainer.replaceChildren(fragment);
+
     if (historyView) {
-        historyCount.textContent = "Afișate " + visibleOrders.length + " din " + orders.length + " comenzi livrate.";
+        historyOffset = offset;
+        historyCount.textContent = `Comenzile ${offset + 1}–${offset + visibleOrders.length} din istoric`;
         historyCount.hidden = false;
-        loadMoreHistoryButton.hidden = visibleOrders.length >= orders.length;
+        newerHistoryButton.hidden = offset === 0;
+        loadMoreHistoryButton.hidden = historyOrders.length <= historyPageSize;
     }
-    window.scrollTo(0, scrollPosition);
+
+    if (focusedOrderId && !productEditor.open && !cancelOrderDialog.open) {
+        const actionButtons = Array.from(ordersContainer.querySelectorAll("button[data-order-id]"));
+        const exact = actionButtons.find(
+            btn => btn.dataset.orderId === focusedOrderId && btn.dataset.orderAction === focusedOrderAction && !btn.disabled
+        );
+        const sameOrder = actionButtons.find(
+            btn => btn.dataset.orderId === focusedOrderId && !btn.disabled
+        );
+        const target = exact || sameOrder;
+        if (target) {
+            target.focus({ preventScroll: true });
+        }
+    }
+
+    if (changedPage) {
+        showHistoryButton.focus({preventScroll: true});
+        showHistoryButton.scrollIntoView({block: "start"});
+    } else {
+        window.scrollTo(0, scrollPosition);
+    }
 }
 
-async function changeOrderStatus(orderId, newStatus) {
+async function changeOrderStatus(orderId, newStatus, options = {}) {
     if (leavingAdmin || isLoggingOut || pendingStatusOrders.has(orderId)) {
-        return;
+        return { ok: false, conflict: false, message: "Operațiune deja în curs." };
     }
     pendingStatusOrders.add(orderId);
+    clearTimeout(refreshTimer);
+    let outcome = { ok: false, conflict: false, message: "Nu am putut schimba statusul comenzii." };
     try {
         const response = await fetch("/orders/" + orderId + "/status", {
             method: "PATCH",
@@ -492,34 +722,67 @@ async function changeOrderStatus(orderId, newStatus) {
 
         if (response.status === 401) {
             redirectToLogin();
-            return;
+            return { ok: false, conflict: false, message: "Sesiunea a expirat." };
         }
         if (!response.ok) {
-            alert("Nu am putut schimba statusul comenzii.");
-            return;
+            const result = await response.json().catch(() => ({}));
+            const conflict = response.status === 409 || response.status === 404;
+            const message = response.status === 409
+                ? "Statusul comenzii #" + orderId + " s-a modificat deja. Lista a fost actualizată."
+                : response.status === 404
+                    ? "Comanda #" + orderId + " nu a fost găsită."
+                    : typeof result.detail === "string"
+                        ? result.detail
+                        : "Nu am putut schimba statusul comenzii.";
+            outcome = { ok: false, conflict, message };
+            return outcome;
         }
-
+        outcome = { ok: true, conflict: false, message: "" };
+        return outcome;
     } catch (error) {
         console.error(error);
-        alert("Verifică conexiunea la server.");
+        outcome = { ok: false, conflict: false, message: "Nu putem contacta serverul. Verifică conexiunea." };
+        return outcome;
     } finally {
         pendingStatusOrders.delete(orderId);
-        await loadOrders();
+        if (!leavingAdmin) {
+            if (!options.fromCancelDialog || outcome.ok || outcome.conflict) {
+                await loadOrders();
+            }
+            scheduleOrdersRefresh();
+        }
     }
 }
 
-async function refreshOrders() {
+function scheduleOrdersRefresh(delay = 5000) {
+    clearTimeout(refreshTimer);
+    if (!leavingAdmin && !isLoggingOut) {
+        refreshTimer = setTimeout(refreshOrders, delay);
+    }
+}
+
+async function triggerOrdersRefresh() {
+    clearTimeout(refreshTimer);
     try {
         await loadOrders();
     } catch (error) {
         console.error(error);
     } finally {
-        if (!leavingAdmin) {
-            refreshTimer = setTimeout(refreshOrders, 5000);
-        }
+        scheduleOrdersRefresh();
     }
 }
 
+async function refreshOrders() {
+    try {
+        if (!ordersSection.hidden) {
+            await loadOrders();
+        }
+    } catch (error) {
+        console.error(error);
+    } finally {
+        scheduleOrdersRefresh();
+    }
+}
 
 async function loadStaff() {
     try {
@@ -530,6 +793,9 @@ async function loadStaff() {
         }
         if (!response.ok) {
             staffInfo.textContent = "Nu putem verifica utilizatorul.";
+            refreshStatus.textContent = "Actualizarea a eșuat";
+            refreshStatus.classList.add("refresh-error");
+            ordersContainer.textContent = "Nu am putut verifica sesiunea. Se reîncearcă automat...";
             return false;
         }
         const user = await response.json();
@@ -545,15 +811,21 @@ async function loadStaff() {
         return true;
     } catch (error) {
         staffInfo.textContent = "Conexiune întreruptă.";
+        refreshStatus.textContent = "Conexiune întreruptă · se reîncearcă";
+        refreshStatus.classList.add("refresh-error");
+        ordersContainer.textContent = "Nu putem contacta serverul. Se reîncearcă automat...";
         return false;
     }
 }
 
 async function initAdmin() {
+    clearTimeout(refreshTimer);
+    if (leavingAdmin) return;
     if (await loadStaff()) {
-        refreshOrders();
+        await refreshOrders();
+    } else if (!leavingAdmin) {
+        refreshTimer = setTimeout(initAdmin, 5000);
     }
 }
-
 
 initAdmin();
